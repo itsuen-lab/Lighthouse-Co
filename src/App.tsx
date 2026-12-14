@@ -4,6 +4,8 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import { signOut } from "firebase/auth";
+import { auth } from "./firebase.ts";
 import { INITIAL_CONTENT, Film, SiteContent, DEFAULT_NAV_ITEMS, NavItem, ArtworkEntry, JournalPost } from "./data/content.ts";
 import { subscribeToSiteContent, saveSiteContentToCloud, normalizeContent } from "./services/contentSync.ts";
 import { recordSiteVisit, recordPostView, recordFilmView } from "./services/analytics.ts";
@@ -734,9 +736,8 @@ export default function App() {
   // Admin & Security Handlers
   const handleSaveAdmin = async (updated: SiteContent): Promise<void> => {
     const normalized = normalizeContent(updated);
-    setContent(normalized);
-    safeSetStorage("lighthouse_content", JSON.stringify(normalized));
     await saveSiteContentToCloud(normalized);
+    setContent(normalized);
   };
 
   const handleToggleArtworkMainExposure = async (filmId: string, artworkIndex: number) => {
@@ -785,7 +786,11 @@ export default function App() {
       films: updatedFilms,
     };
 
-    await handleSaveAdmin(updatedContent);
+    try {
+      await handleSaveAdmin(updatedContent);
+    } catch (err) {
+      console.warn("Direct artwork exposure save notice:", err);
+    }
   };
 
   const handleUpdateArtworkDesignerDirect = async (filmId: string, artworkIndex: number, currentDesigner: string) => {
@@ -818,7 +823,11 @@ export default function App() {
       films: updatedFilms,
     };
 
-    await handleSaveAdmin(updatedContent);
+    try {
+      await handleSaveAdmin(updatedContent);
+    } catch (err) {
+      console.warn("Direct artwork designer save notice:", err);
+    }
   };
 
   const handleResetAdmin = async () => {
@@ -843,6 +852,7 @@ export default function App() {
   const handleLogout = () => {
     setIsAuthenticated(false);
     safeRemoveStorage("lh_is_authenticated");
+    signOut(auth).catch(() => {});
     setIsAdminOpen(false);
     if (window.location.hash === "#admin") {
       window.location.hash = "home";

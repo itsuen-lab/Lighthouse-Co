@@ -2,7 +2,7 @@
   "entities": {
     "SiteContent": {
       "title": "SiteContent",
-      "description": "Global website content configuration containing films, promos, hero slides, and contact info",
+      "description": "Global website content configuration containing films, promos, hero slides, journal posts, logo assets, and contact info",
       "type": "object",
       "properties": {
         "featured": {
@@ -29,26 +29,106 @@
           "type": "object",
           "description": "Director quote and photo section"
         },
+        "directorNotes": {
+          "type": "array",
+          "description": "List of director note entries"
+        },
+        "directorNotesVisible": {
+          "type": "boolean",
+          "description": "Whether director notes section is visible"
+        },
+        "journalPosts": {
+          "type": "array",
+          "description": "List of journal post entries"
+        },
+        "journalVisible": {
+          "type": "boolean",
+          "description": "Whether journal section is visible"
+        },
+        "about": {
+          "type": "object",
+          "description": "About section KO/EN copy"
+        },
         "contact": {
           "type": "object",
           "description": "Contact info, links, and inquiry form endpoint"
         },
+        "artworksVisible": {
+          "type": "boolean",
+          "description": "Whether artworks section is visible"
+        },
+        "mainArtworkIds": {
+          "type": "array",
+          "description": "List of artwork IDs pinned to the main page"
+        },
+        "logo": {
+          "type": "object",
+          "description": "Official white/black brand logo URLs and description"
+        },
+        "promo": {
+          "type": "object",
+          "description": "Legacy single promo configuration"
+        },
         "updatedAt": {
           "type": "string",
-          "description": "Timestamp of the last update"
+          "maxLength": 64,
+          "description": "ISO timestamp of the last update"
+        },
+        "serverUpdatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp enforced by Firestore security rules"
         },
         "updatedBy": {
           "type": "string",
-          "description": "Email address of the admin who made the update"
+          "maxLength": 128,
+          "description": "Email address or identifier of the admin who made the update"
         }
       },
       "required": ["featured", "films", "promos", "updatedAt"]
+    },
+    "SiteAnalytics": {
+      "title": "SiteAnalytics",
+      "description": "Aggregated website visit counts and post/film view counters",
+      "type": "object",
+      "properties": {
+        "totalVisits": {
+          "type": "number",
+          "description": "Total site visits"
+        },
+        "todayVisits": {
+          "type": "number",
+          "description": "Today's site visits"
+        },
+        "dailyVisits": {
+          "type": "object",
+          "description": "Daily visit counts keyed by YYYY-MM-DD"
+        },
+        "postViews": {
+          "type": "object",
+          "description": "Journal post view counts keyed by post ID"
+        },
+        "filmViews": {
+          "type": "object",
+          "description": "Film detail view counts keyed by film ID"
+        },
+        "lastUpdated": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of the last analytics update"
+        }
+      },
+      "required": ["totalVisits"]
     }
   },
   "firestore": {
     "/site_content/{contentId}": {
       "schema": "SiteContent",
-      "description": "Global site content documents"
+      "description": "Global site content documents (primary document: main)"
+    },
+    "/site_analytics/{analyticsId}": {
+      "schema": "SiteAnalytics",
+      "description": "Site analytics summary documents (primary document: summary)"
     }
   }
 }

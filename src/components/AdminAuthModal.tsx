@@ -4,7 +4,9 @@
  */
 
 import React, { useState } from "react";
-import { Lock, Eye, EyeOff, X, AlertCircle, ArrowRight } from "lucide-react";
+import { Lock, Eye, EyeOff, X, AlertCircle, ArrowRight, Loader2, ShieldCheck } from "lucide-react";
+import { signInWithPopup } from "firebase/auth";
+import { auth, googleProvider } from "../firebase.ts";
 
 interface AdminAuthModalProps {
   isOpen: boolean;
@@ -22,10 +24,41 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
 
   if (!isOpen) return null;
 
   const MASTER_PASSWORD = "Diddlsah211!!@@";
+
+  const handleGoogleLogin = async () => {
+    setError(null);
+    setIsGoogleLoading(true);
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      const email = result.user?.email || "";
+      if (email && email.toLowerCase() !== "itsuen@gmail.com") {
+        setError(
+          `로그인된 계정(${email})은 허용된 관리자 이메일(itsuen@gmail.com)과 다릅니다. 관리자 권한이 설정된 계정으로 로그인해 주세요.`
+        );
+        return;
+      }
+      onSuccess();
+    } catch (err: any) {
+      const code = err?.code || "";
+      if (code === "auth/popup-closed-by-user") {
+        setError("Google 로그인 창이 닫혔습니다.");
+      } else if (code === "auth/unauthorized-domain") {
+        const host = typeof window !== "undefined" ? window.location.hostname : "";
+        setError(
+          `현재 도메인(${host})이 Firebase 승인된 도메인에 등록되지 않았습니다. Firebase Console > Authentication > 설정 > 승인된 도메인에 추가하거나 아래 비밀번호로 접속하세요.`
+        );
+      } else {
+        setError(`Google 로그인 실패: ${err?.message || String(err)}`);
+      }
+    } finally {
+      setIsGoogleLoading(false);
+    }
+  };
 
   const handleSubmitPassword = (e: React.FormEvent) => {
     e.preventDefault();
@@ -88,7 +121,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
           <X size={18} />
         </button>
 
-        <div style={{ textAlign: "center", marginBottom: "26px" }}>
+        <div style={{ textAlign: "center", marginBottom: "24px" }}>
           <div
             style={{
               width: "48px",
@@ -115,9 +148,9 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
             LIGHTHOUSE 관리자 인증
           </h2>
           <p style={{ fontSize: "12px", color: "#888", margin: 0, lineHeight: 1.5 }}>
-            사이트 콘텐츠 및 프로모션을 관리하기 위한
+            클라우드 Firestore 실시간 저장을 위해
             <br />
-            관리자 비밀번호를 입력해 주세요.
+            관리자 Google 계정 또는 비밀번호로 인증하세요.
           </p>
         </div>
 
@@ -125,7 +158,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
           <div
             style={{
               display: "flex",
-              alignItems: "center",
+              alignItems: "flex-start",
               gap: "8px",
               background: "rgba(239, 68, 68, 0.15)",
               border: "1px solid rgba(239, 68, 68, 0.3)",
@@ -133,15 +166,57 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
               fontSize: "12px",
               padding: "10px 14px",
               marginBottom: "18px",
+              lineHeight: 1.5,
             }}
           >
-            <AlertCircle size={15} />
+            <AlertCircle size={15} style={{ flexShrink: 0, marginTop: "2px" }} />
             <span>{error}</span>
           </div>
         )}
 
+        {/* Primary Google Cloud Admin Login */}
+        <button
+          type="button"
+          disabled={isGoogleLoading}
+          onClick={handleGoogleLogin}
+          style={{
+            width: "100%",
+            background: "#f59e0b",
+            color: "#000000",
+            border: 0,
+            padding: "12px 16px",
+            fontSize: "13px",
+            fontWeight: 800,
+            letterSpacing: "0.02em",
+            cursor: isGoogleLoading ? "wait" : "pointer",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: "8px",
+            marginBottom: "18px",
+          }}
+        >
+          {isGoogleLoading ? <Loader2 size={16} className="animate-spin" /> : <ShieldCheck size={16} />}
+          <span>{isGoogleLoading ? "Google 인증 중..." : "Google 관리자 로그인 (클라우드 저장용)"}</span>
+        </button>
+
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "12px",
+            marginBottom: "18px",
+            color: "#666",
+            fontSize: "11px",
+          }}
+        >
+          <div style={{ flex: 1, height: "1px", background: "rgba(255,255,255,0.1)" }} />
+          <span>또는 비밀번호 입력</span>
+          <div style={{ flex: 1, height: "1px", background: "rgba(255,255,255,0.1)" }} />
+        </div>
+
         <form onSubmit={handleSubmitPassword}>
-          <div style={{ marginBottom: "20px" }}>
+          <div style={{ marginBottom: "16px" }}>
             <label
               style={{
                 display: "block",
@@ -156,7 +231,6 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
             </label>
             <div style={{ position: "relative" }}>
               <input
-                autoFocus
                 type={showPassword ? "text" : "password"}
                 placeholder="비밀번호 입력"
                 value={password}
@@ -214,7 +288,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
               gap: "8px",
             }}
           >
-            <span>관리자 접속하기</span>
+            <span>비밀번호로 접속하기</span>
             <ArrowRight size={15} />
           </button>
         </form>

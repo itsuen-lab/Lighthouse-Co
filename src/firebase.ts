@@ -4,37 +4,59 @@
  */
 
 import { initializeApp, getApps, getApp, FirebaseApp } from "firebase/app";
-import { getFirestore, Firestore } from "firebase/firestore";
+import { getAuth, GoogleAuthProvider, Auth } from "firebase/auth";
+import { getFirestore, Firestore, doc, getDocFromServer } from "firebase/firestore";
+import firebaseAppletConfig from "../firebase-applet-config.json";
 
-export const firebaseConfig = {
-  apiKey: "AIzaSyCSXTFSvq9oGl_2jfBjZiDmSjrBn--TDug",
-  authDomain: "lighthouse-3bb68.firebaseapp.com",
-  projectId: "lighthouse-3bb68",
-  storageBucket: "lighthouse-3bb68.firebasestorage.app",
-  messagingSenderId: "524933538951",
-  appId: "1:524933538951:web:302ef1a1608119dfdd4422",
-  measurementId: "G-CCX4NG5XGL",
-};
+interface FirebaseAppletConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  appId: string;
+  measurementId?: string;
+  firestoreDatabaseId?: string;
+}
 
-// Safe Firebase App and Firestore initialization
+export const firebaseConfig: FirebaseAppletConfig = firebaseAppletConfig as FirebaseAppletConfig;
+
 let appInstance: FirebaseApp;
 let dbInstance: Firestore;
+let authInstance: Auth;
 
 try {
   appInstance = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
-  dbInstance = getFirestore(appInstance);
+  dbInstance = firebaseConfig.firestoreDatabaseId
+    ? getFirestore(appInstance, firebaseConfig.firestoreDatabaseId)
+    : getFirestore(appInstance);
+  authInstance = getAuth(appInstance);
 } catch (error) {
   console.warn("Firebase initial setup caught (re-trying safely):", error);
-  try {
-    appInstance = initializeApp(firebaseConfig);
-    dbInstance = getFirestore(appInstance);
-  } catch (err2) {
-    console.error("Firebase secondary initialization error:", err2);
-  }
+  appInstance = initializeApp(firebaseConfig);
+  dbInstance = firebaseConfig.firestoreDatabaseId
+    ? getFirestore(appInstance, firebaseConfig.firestoreDatabaseId)
+    : getFirestore(appInstance);
+  authInstance = getAuth(appInstance);
 }
 
 export const app = appInstance!;
 export const db = dbInstance!;
+export const auth = authInstance!;
+export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: "select_account" });
+
+async function testConnection() {
+  if (!db) return;
+  try {
+    await getDocFromServer(doc(db, "test", "connection"));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("the client is offline")) {
+      console.error("Please check your Firebase configuration.");
+    }
+  }
+}
+testConnection();
 
 export enum OperationType {
   CREATE = "create",
@@ -45,11 +67,68 @@ export enum OperationType {
   WRITE = "write",
 }
 
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
-): void {
-  const errMsg = error instanceof Error ? error.message : String(error);
-  console.warn(`[Firestore Safe Notice] Operation: ${operationType}, Path: ${path}, Details: ${errMsg}`);
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth?.currentUser?.uid ?? null,
+      email: auth?.currentUser?.email ?? null,
+      emailVerified: auth?.currentUser?.emailVerified ?? null,
+      isAnonymous: auth?.currentUser?.isAnonymous ?? null,
+      tenantId: auth?.currentUser?.tenantId ?? null,
+      providerInfo:
+        auth?.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error("Firestore Error: ", JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+export function formatFirestoreErrorForUser(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  try {
+    const parsed = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
+    const msg = parsed.error || raw;
+    if (msg.includes("Missing or insufficient permissions") || msg.includes("permission-denied")) {
+      if (!auth?.currentUser) {
+        return "권한이 없습니다. Google 관리자 계정(itsuen@gmail.com) 로그인 및 Firestore 보안 규칙 업데이트가 필요합니다.";
+      }
+      return `Firestore 접근 권한이 거부되었습니다 (${auth.currentUser.email || "미인증"}). Firebase Console에서 Firestore 규칙을 업데이트해 주세요.`;
+    }
+    if (msg.includes("Quota exceeded")) {
+      return "Firestore 일일 무료 할당량이 초과되었습니다.";
+    }
+    return msg;
+  } catch {
+    if (raw.includes("Missing or insufficient permissions") || raw.includes("permission-denied")) {
+      return "Firestore 접근 권한이 거부되었습니다. Google 관리자 로그인 및 Firestore 규칙을 확인해 주세요.";
+    }
+    return raw;
+  }
 }

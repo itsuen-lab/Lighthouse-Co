@@ -4,7 +4,7 @@
  */
 
 import { doc, getDoc, setDoc, increment } from "firebase/firestore";
-import { db } from "../firebase.ts";
+import { db, auth } from "../firebase.ts";
 
 export interface AnalyticsData {
   totalVisits: number;
@@ -31,7 +31,6 @@ const DEFAULT_ANALYTICS: AnalyticsData = {
   totalVisits: 148,
   todayVisits: 12,
   dailyVisits: {
-    // Seed initial realistic baseline for visualization
     "2026-10-30": 18,
     "2026-10-31": 24,
     "2026-11-01": 29,
@@ -89,6 +88,10 @@ export function saveLocalAnalytics(data: AnalyticsData) {
   }
 }
 
+function isAdminAuthReady(): boolean {
+  return Boolean(auth?.currentUser && auth.currentUser.emailVerified);
+}
+
 /**
  * Silently records a page visit (deduped per browser session)
  */
@@ -96,7 +99,6 @@ export async function recordSiteVisit(): Promise<void> {
   const today = getTodayString();
   const sessionKey = `lh_visited_${today}`;
 
-  // Count once per browser session per day
   try {
     if (typeof window !== "undefined" && window.sessionStorage) {
       if (window.sessionStorage.getItem(sessionKey)) {
@@ -108,7 +110,6 @@ export async function recordSiteVisit(): Promise<void> {
     // ignore
   }
 
-  // Update local cache
   const local = getLocalAnalytics();
   local.totalVisits = (local.totalVisits || 0) + 1;
   local.todayVisits = (local.dailyVisits[today] || 0) + 1;
@@ -116,8 +117,7 @@ export async function recordSiteVisit(): Promise<void> {
   local.lastUpdated = new Date().toISOString();
   saveLocalAnalytics(local);
 
-  // Update Firestore if available
-  if (db) {
+  if (db && isAdminAuthReady()) {
     try {
       const statsRef = doc(db, STATS_COLLECTION, STATS_DOC_ID);
       await setDoc(
@@ -129,8 +129,8 @@ export async function recordSiteVisit(): Promise<void> {
         },
         { merge: true }
       );
-    } catch (err) {
-      console.warn("Firestore recordSiteVisit caught (using local):", err);
+    } catch {
+      // fallback silently to local cache
     }
   }
 }
@@ -150,13 +150,12 @@ export async function recordPostView(postId: string): Promise<void> {
     // ignore
   }
 
-  // Update local cache
   const local = getLocalAnalytics();
   local.postViews[postId] = (local.postViews[postId] || 0) + 1;
   local.lastUpdated = new Date().toISOString();
   saveLocalAnalytics(local);
 
-  if (db) {
+  if (db && isAdminAuthReady()) {
     try {
       const statsRef = doc(db, STATS_COLLECTION, STATS_DOC_ID);
       await setDoc(
@@ -167,8 +166,8 @@ export async function recordPostView(postId: string): Promise<void> {
         },
         { merge: true }
       );
-    } catch (err) {
-      console.warn("Firestore recordPostView caught (using local):", err);
+    } catch {
+      // fallback silently to local cache
     }
   }
 }
@@ -188,13 +187,12 @@ export async function recordFilmView(filmId: string): Promise<void> {
     // ignore
   }
 
-  // Update local cache
   const local = getLocalAnalytics();
   local.filmViews[filmId] = (local.filmViews[filmId] || 0) + 1;
   local.lastUpdated = new Date().toISOString();
   saveLocalAnalytics(local);
 
-  if (db) {
+  if (db && isAdminAuthReady()) {
     try {
       const statsRef = doc(db, STATS_COLLECTION, STATS_DOC_ID);
       await setDoc(
@@ -205,20 +203,20 @@ export async function recordFilmView(filmId: string): Promise<void> {
         },
         { merge: true }
       );
-    } catch (err) {
-      console.warn("Firestore recordFilmView caught (using local):", err);
+    } catch {
+      // fallback silently to local cache
     }
   }
 }
 
 /**
- * Fetches latest analytics data from Firestore with local fallback
+ * Fetches latest analytics data from Firestore (when authenticated) with local fallback
  */
 export async function fetchAnalyticsData(): Promise<AnalyticsData> {
   const local = getLocalAnalytics();
   const today = getTodayString();
 
-  if (!db) {
+  if (!db || !isAdminAuthReady()) {
     local.todayVisits = local.dailyVisits[today] || 0;
     return local;
   }
@@ -240,7 +238,6 @@ export async function fetchAnalyticsData(): Promise<AnalyticsData> {
       saveLocalAnalytics(merged);
       return merged;
     } else {
-      // Initialize doc on Firestore with baseline
       await setDoc(statsRef, local, { merge: true });
     }
   } catch (err) {
@@ -264,7 +261,7 @@ export async function resetAnalyticsData(): Promise<AnalyticsData> {
     lastUpdated: new Date().toISOString(),
   };
   saveLocalAnalytics(fresh);
-  if (db) {
+  if (db && isAdminAuthReady()) {
     try {
       const statsRef = doc(db, STATS_COLLECTION, STATS_DOC_ID);
       await setDoc(statsRef, fresh);

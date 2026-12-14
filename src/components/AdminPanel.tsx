@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback } from "react";
+import { onAuthStateChanged, signInWithPopup, User } from "firebase/auth";
+import { auth, googleProvider, formatFirestoreErrorForUser } from "../firebase.ts";
 import { Film, SiteContent, PromoCard, NavItem, DEFAULT_NAV_ITEMS, ContactInfo, INITIAL_CONTENT, ArtworkEntry, DirectorNote, JournalPost } from "../data/content.ts";
-import { normalizeContent, checkFirestoreStatus } from "../services/contentSync.ts";
+import { normalizeContent, checkFirestoreStatus, CloudStatusResult } from "../services/contentSync.ts";
 import { resolveAssetUrl, formatGoogleDriveImageUrl } from "../utils/assets.ts";
 import {
   Film as FilmIcon,
@@ -77,19 +79,43 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   initialTab,
 }) => {
   const [data, setData] = useState<SiteContent>(() => normalizeContent(content));
-  const [cloudStatus, setCloudStatus] = useState<{ connected: boolean; filmCount: number; updatedAt?: string }>({
-    connected: true,
+  const [authUser, setAuthUser] = useState<User | null>(() => auth?.currentUser ?? null);
+  const [isCheckingCloud, setIsCheckingCloud] = useState<boolean>(true);
+  const [cloudStatus, setCloudStatus] = useState<CloudStatusResult>({
+    connected: false,
     filmCount: data.films?.length || 9,
+    authEmail: auth?.currentUser?.email ?? null,
+    isAdminSignedIn: Boolean(auth?.currentUser?.emailVerified),
   });
   const [lastSavedTime, setLastSavedTime] = useState<string | null>(null);
   const lastSaveTimeRef = React.useRef<number>(0);
+  const debounceSaveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Periodically and on-mount verify Cloud Firestore connection & doc
-  useEffect(() => {
-    checkFirestoreStatus().then((status) => {
+  const refreshCloudStatus = useCallback(async () => {
+    setIsCheckingCloud(true);
+    try {
+      const status = await checkFirestoreStatus();
       setCloudStatus(status);
-    });
+      return status;
+    } finally {
+      setIsCheckingCloud(false);
+    }
   }, []);
+
+  useEffect(() => {
+    refreshCloudStatus();
+    if (!auth) return;
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+      refreshCloudStatus();
+    });
+    return () => {
+      unsubscribe();
+      if (debounceSaveTimerRef.current) {
+        clearTimeout(debounceSaveTimerRef.current);
+      }
+    };
+  }, [refreshCloudStatus]);
 
   // When content prop updates from real-time Firestore sync, update data
   useEffect(() => {
@@ -167,7 +193,62 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3500);
+    setTimeout(() => setToastMessage(null), 4500);
+  };
+
+  const persistContent = useCallback(
+    async (nextData: SiteContent, successMsg?: string): Promise<boolean> => {
+      lastSaveTimeRef.current = Date.now();
+      try {
+        await Promise.resolve(onSave(nextData));
+        const nowStr = new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        setLastSavedTime(nowStr);
+        setCloudStatus((prev) => ({ ...prev, connected: true, error: undefined }));
+        if (successMsg) {
+          showToast(successMsg);
+        }
+        return true;
+      } catch (err) {
+        const readable = formatFirestoreErrorForUser(err);
+        setCloudStatus((prev) => ({ ...prev, error: readable }));
+        showToast(`❌ 클라우드 저장 실패: ${readable}`);
+        return false;
+      }
+    },
+    [onSave]
+  );
+
+  const debouncedPersistContent = useCallback(
+    (nextData: SiteContent) => {
+      lastSaveTimeRef.current = Date.now();
+      if (debounceSaveTimerRef.current) {
+        clearTimeout(debounceSaveTimerRef.current);
+      }
+      debounceSaveTimerRef.current = setTimeout(() => {
+        persistContent(nextData);
+      }, 1000);
+    },
+    [persistContent]
+  );
+
+  const handleGoogleConnect = async () => {
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      const email = result.user?.email || "";
+      if (email && email.toLowerCase() !== "itsuen@gmail.com") {
+        showToast(`❌ 관리자 계정(itsuen@gmail.com)이 아닙니다: ${email}`);
+        return;
+      }
+      await refreshCloudStatus();
+      showToast(`✅ Google 관리자(${email}) 연결 완료`);
+    } catch (err: any) {
+      if (err?.code === "auth/unauthorized-domain") {
+        const host = typeof window !== "undefined" ? window.location.hostname : "";
+        showToast(`❌ 승인되지 않은 도메인(${host})입니다. Firebase Console에서 도메인을 추가해 주세요.`);
+      } else if (err?.code !== "auth/popup-closed-by-user") {
+        showToast(`❌ Google 로그인 실패: ${err?.message || String(err)}`);
+      }
+    }
   };
 
   // Journal Action Handlers
@@ -204,7 +285,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
+    persistContent(nextData, "새 저널 게시글이 성공적으로 등록 및 저장되었습니다.");
 
     // Reset inputs
     setNewJournalTitle("");
@@ -214,7 +295,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setNewJournalContent("");
     setNewJournalVisibleOnMain(true);
     setNewJournalVisibleOnBoard(true);
-    showToast("새 저널 게시글이 성공적으로 등록 및 저장되었습니다.");
   };
 
   const handleAddTagToJournalPost = (postId: string, rawTag: string) => {
@@ -230,9 +310,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const nextData: SiteContent = { ...data, journalPosts: nextList };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
     setEditingPostNewTag((prev) => ({ ...prev, [postId]: "" }));
-    showToast(`‘#${clean}’ 태그가 추가되었습니다.`);
+    persistContent(nextData, `‘#${clean}’ 태그가 추가되었습니다.`);
   };
 
   const handleRemoveTagFromJournalPost = (postId: string, tagToRemove: string) => {
@@ -245,8 +324,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const nextData: SiteContent = { ...data, journalPosts: nextList };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
-    showToast(`‘#${tagToRemove}’ 태그가 삭제되었습니다.`);
+    persistContent(nextData, `‘#${tagToRemove}’ 태그가 삭제되었습니다.`);
   };
 
   const handleUpdateJournalPost = (id: string, field: keyof JournalPost, value: any) => {
@@ -269,9 +347,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       ...data,
       journalPosts: nextList,
     };
-    lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
+    debouncedPersistContent(nextData);
   };
 
   const handleDeleteJournalPost = (id: string) => {
@@ -293,12 +370,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
-
     if (selectedJournalId === targetId) setSelectedJournalId(null);
     if (editingJournalId === targetId) setEditingJournalId(null);
     setJournalDeleteTarget(null);
-    showToast(`‘${targetTitle || "저널 게시글"}’이(가) 정상적으로 삭제되었습니다.`);
+    persistContent(nextData, `‘${targetTitle || "저널 게시글"}’이(가) 정상적으로 삭제되었습니다.`);
   };
 
   const handleToggleJournalMainVisibility = (id: string, e?: React.MouseEvent) => {
@@ -327,8 +402,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
-    showToast(`[메인 발행] 상태가 ${nextVal ? "ON(노출)" : "OFF(숨김)"}으로 전환되었습니다.`);
+    persistContent(nextData, `[메인 발행] 상태가 ${nextVal ? "ON(노출)" : "OFF(숨김)"}으로 전환되었습니다.`);
   };
 
   const handleToggleJournalBoardVisibility = (id: string, e?: React.MouseEvent) => {
@@ -357,8 +431,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
-    showToast(`[게시판 발행] 상태가 ${nextVal ? "ON(노출)" : "OFF(숨김)"}으로 전환되었습니다.`);
+    persistContent(nextData, `[게시판 발행] 상태가 ${nextVal ? "ON(노출)" : "OFF(숨김)"}으로 전환되었습니다.`);
   };
 
   const handleToggleJournalVisibility = (id: string) => {
@@ -374,8 +447,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
-    showToast(`해당 저널 게시글의 전체 노출이 [${nextVal ? "ON" : "OFF"}]으로 변경되었습니다.`);
+    persistContent(nextData, `해당 저널 게시글의 전체 노출이 [${nextVal ? "ON" : "OFF"}]으로 변경되었습니다.`);
   };
 
   const handleMoveJournalPost = (index: number, direction: "up" | "down") => {
@@ -391,8 +463,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
-    showToast(`저널 게시글 순서가 변경되었습니다 (${targetIndex + 1}번째로 이동).`);
+    persistContent(nextData, `저널 게시글 순서가 변경되었습니다 (${targetIndex + 1}번째로 이동).`);
   };
 
   const handleSetJournalPostRank = (fromIndex: number, toRank: number) => {
@@ -407,8 +478,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
-    showToast(`저널 게시글이 ${toRank}번째 순위로 배치되었습니다.`);
+    persistContent(nextData, `저널 게시글이 ${toRank}번째 순위로 배치되었습니다.`);
   };
 
   const handleToggleJournalSectionVisibility = () => {
@@ -419,8 +489,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
-    showToast(`메인 화면 저널 섹션이 [${nextVal ? "노출" : "숨김"}] 처리되었습니다.`);
+    persistContent(nextData, `메인 화면 저널 섹션이 [${nextVal ? "노출" : "숨김"}] 처리되었습니다.`);
   };
 
   const handleAboutChange = (field: "ko" | "en", value: string) => {
@@ -433,9 +502,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       ...data,
       about: nextAbout,
     };
-    lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
+    debouncedPersistContent(nextData);
   };
 
   // Film Handlers
@@ -452,9 +520,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       ...data,
       films: nextFilms,
     };
-    lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
+    debouncedPersistContent(nextData);
   };
 
   const handleFilmPatch = (id: string, patch: Partial<Film>) => {
@@ -470,9 +537,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       ...data,
       films: nextFilms,
     };
-    lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
+    debouncedPersistContent(nextData);
   };
 
   const handleAddNewIndividualArtwork = () => {
@@ -745,8 +811,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
-    showToast(`[${artTitleOrType}] 메인 노출이 [${nextVal ? "ON" : "OFF"}]으로 변경되었습니다 (즉시 저장 완료).`);
+    persistContent(nextData, `[${artTitleOrType}] 메인 노출이 [${nextVal ? "ON" : "OFF"}]으로 변경되었습니다.`);
   };
 
   interface FlatArtworkItem {
@@ -913,8 +978,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
     lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
-    showToast(`아트워크가 ${toIndex + 1}순위(${toIndex === 0 ? "★제일 왼쪽" : ""}) 위치로 변경 및 저장되었습니다.`);
+    persistContent(nextData, `아트워크가 ${toIndex + 1}순위(${toIndex === 0 ? "★제일 왼쪽" : ""}) 위치로 변경 및 저장되었습니다.`);
   };
 
   const handleMoveArtworkStep = (index: number, direction: "up" | "down") => {
@@ -953,9 +1017,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       ...data,
       films: nextFilms,
     };
-    lastSaveTimeRef.current = Date.now();
     setData(nextData);
-    onSave(nextData);
+    debouncedPersistContent(nextData);
   };
 
   // Main Navigation Menu Handlers
@@ -1186,17 +1249,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // Save to parent & cloud
   const handleSaveAll = async () => {
+    if (debounceSaveTimerRef.current) {
+      clearTimeout(debounceSaveTimerRef.current);
+      debounceSaveTimerRef.current = null;
+    }
     try {
       setIsSaving(true);
-      await onSave(data);
+      await Promise.resolve(onSave(data));
       const nowStr = new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
       setLastSavedTime(nowStr);
       showToast("✅ 클라우드 Firestore(lighthouse-3bb68)에 실시간 저장 완료! (모바일 및 모든 기기 즉시 반영)");
-      checkFirestoreStatus().then((st) => setCloudStatus(st));
+      refreshCloudStatus();
     } catch (err: any) {
       console.error("Cloud save error:", err);
-      const errorMessage = err?.message || String(err) || "알 수 없는 에러";
-      showToast("❌ 저장 실패: " + errorMessage);
+      const readable = formatFirestoreErrorForUser(err);
+      setCloudStatus((prev) => ({ ...prev, error: readable }));
+      showToast("❌ 저장 실패: " + readable);
     } finally {
       setIsSaving(false);
     }
@@ -1205,13 +1273,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleRefreshFromCloud = async () => {
     try {
       setIsSaving(true);
-      const st = await checkFirestoreStatus();
-      setCloudStatus(st);
+      const st = await refreshCloudStatus();
       const fresh = normalizeContent(content);
       setData(fresh);
-      showToast("🔄 클라우드 최신 데이터를 성공적으로 불러왔습니다.");
+      if (st.connected) {
+        showToast("🔄 클라우드 최신 데이터를 성공적으로 불러왔습니다.");
+      } else {
+        showToast("❌ 클라우드 연결 실패: " + (st.error || "권한 또는 규칙 확인 필요"));
+      }
     } catch (err: any) {
-      showToast("클라우드 데이터 확인 실패: " + (err?.message || "오류"));
+      showToast("❌ 클라우드 데이터 확인 실패: " + formatFirestoreErrorForUser(err));
     } finally {
       setIsSaving(false);
     }
@@ -1281,25 +1352,58 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
         <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
           {/* Cloud Sync Status Badge */}
           <div
+            title={cloudStatus.error || undefined}
             style={{
               display: "flex",
               alignItems: "center",
               gap: "8px",
-              background: cloudStatus.connected ? "rgba(34, 197, 94, 0.15)" : "rgba(239, 68, 68, 0.15)",
-              border: `1px solid ${cloudStatus.connected ? "rgba(34, 197, 94, 0.4)" : "rgba(239, 68, 68, 0.4)"}`,
+              background: !cloudStatus.connected
+                ? "rgba(239, 68, 68, 0.15)"
+                : authUser
+                ? "rgba(34, 197, 94, 0.15)"
+                : "rgba(245, 158, 11, 0.15)",
+              border: `1px solid ${
+                !cloudStatus.connected
+                  ? "rgba(239, 68, 68, 0.4)"
+                  : authUser
+                  ? "rgba(34, 197, 94, 0.4)"
+                  : "rgba(245, 158, 11, 0.4)"
+              }`,
               padding: "6px 12px",
               fontSize: "11px",
               fontWeight: 600,
-              color: cloudStatus.connected ? "#4ade80" : "#f87171",
+              color: !cloudStatus.connected ? "#f87171" : authUser ? "#4ade80" : "#fbbf24",
               borderRadius: "4px",
             }}
           >
             <Cloud size={14} />
             <span>
-              {cloudStatus.connected
-                ? `Firebase Firestore 실시간 연동 (영화 ${cloudStatus.filmCount || data.films.length}편)`
-                : "클라우드 연결 확인 중..."}
+              {isCheckingCloud
+                ? "클라우드 연결 확인 중..."
+                : !cloudStatus.connected
+                ? `클라우드 오류: ${cloudStatus.error || "권한 거부(규칙 확인 필요)"}`
+                : authUser
+                ? `Firestore 연동 (${authUser.email || "인증됨"} · 영화 ${cloudStatus.filmCount || data.films.length}편)`
+                : `읽기 연결됨 · 쓰기 전 Google 로그인 필요`}
             </span>
+            {!authUser && (
+              <button
+                type="button"
+                onClick={handleGoogleConnect}
+                style={{
+                  background: "#f59e0b",
+                  color: "#000",
+                  border: "none",
+                  padding: "2px 8px",
+                  fontSize: "10px",
+                  fontWeight: 800,
+                  cursor: "pointer",
+                  borderRadius: "3px",
+                }}
+              >
+                Google 연결
+              </button>
+            )}
             <button
               type="button"
               disabled={isSaving}
@@ -1322,7 +1426,6 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
               <RefreshCw size={10} className={isSaving ? "animate-spin" : ""} />
               새로고침
             </button>
-
           </div>
 
           {lastSavedTime && (
@@ -1335,12 +1438,13 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
             <span
               style={{
                 fontSize: "12px",
-                color: "#86efac",
-                background: "rgba(22, 101, 52, 0.5)",
+                color: toastMessage.startsWith("❌") ? "#fecaca" : "#86efac",
+                background: toastMessage.startsWith("❌") ? "rgba(153, 27, 27, 0.75)" : "rgba(22, 101, 52, 0.5)",
                 padding: "6px 14px",
                 borderRadius: "4px",
-                border: "1px solid rgba(134, 239, 172, 0.4)",
+                border: toastMessage.startsWith("❌") ? "1px solid rgba(248, 113, 113, 0.5)" : "1px solid rgba(134, 239, 172, 0.4)",
                 fontWeight: 600,
+                maxWidth: "360px",
               }}
             >
               {toastMessage}
@@ -3997,10 +4101,8 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
                       onChange={(e) => {
                         const nextVal = e.target.checked;
                         const nextData = { ...data, artworksVisible: nextVal };
-                        lastSaveTimeRef.current = Date.now();
                         setData(nextData);
-                        onSave(nextData);
-                        showToast(`메인화면 아트워크 섹션이 ${nextVal ? "노출 [ON]" : "전체 숨김 [OFF]"} 처리되었습니다 (즉시 저장 완료).`);
+                        persistContent(nextData, `메인화면 아트워크 섹션이 ${nextVal ? "노출 [ON]" : "전체 숨김 [OFF]"} 처리되었습니다.`);
                       }}
                       style={{ accentColor: "#f59e0b", width: "16px", height: "16px", cursor: "pointer" }}
                     />
@@ -4902,8 +5004,7 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
                 },
               };
               setData(nextData);
-              onSave(nextData);
-              showToast("새 디렉터스 노트가 추가되었습니다 (하단에 이어서 노출).");
+              persistContent(nextData, "새 디렉터스 노트가 추가되었습니다 (하단에 이어서 노출).");
             };
 
             const handleUpdateDirectorNote = (id: string, field: keyof DirectorNote, val: any) => {
@@ -4923,7 +5024,7 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
                 },
               };
               setData(nextData);
-              onSave(nextData);
+              debouncedPersistContent(nextData);
             };
 
             const exposedNotes = currentNotes.filter((n) => n.visible !== false);
@@ -4947,8 +5048,7 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
                 },
               };
               setData(nextData);
-              onSave(nextData);
-              showToast(nextState ? "디렉터스 노트가 메인에 노출되도록 등록되었습니다." : "디렉터스 노트의 메인 노출이 해제되었습니다.");
+              persistContent(nextData, nextState ? "디렉터스 노트가 메인에 노출되도록 등록되었습니다." : "디렉터스 노트의 메인 노출이 해제되었습니다.");
             };
 
             const handleMoveDirectorNote = (expIndex: number, direction: "up" | "down") => {
@@ -4970,8 +5070,7 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
                 },
               };
               setData(nextData);
-              onSave(nextData);
-              showToast(`노출 순위가 ${targetExpIndex + 1}순위로 변경되었습니다.`);
+              persistContent(nextData, `노출 순위가 ${targetExpIndex + 1}순위로 변경되었습니다.`);
             };
 
             const handleSetDirectorNoteRank = (currentExpIndex: number, targetRank: number) => {
@@ -4992,8 +5091,7 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
                 },
               };
               setData(nextData);
-              onSave(nextData);
-              showToast(`${targetRank}순위로 노출 순서가 변경되었습니다.`);
+              persistContent(nextData, `${targetRank}순위로 노출 순서가 변경되었습니다.`);
             };
 
             const handleDeleteDirectorNote = (id: string, index?: number) => {
@@ -5014,8 +5112,7 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
                 },
               };
               setData(nextData);
-              onSave(nextData);
-              showToast("디렉터스 노트가 삭제되었습니다.");
+              persistContent(nextData, "디렉터스 노트가 삭제되었습니다.");
             };
 
             const exposedCount = exposedNotes.length;
@@ -5067,8 +5164,7 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
                           const nextVal = e.target.checked;
                           const nextData = { ...data, directorNotesVisible: nextVal };
                           setData(nextData);
-                          onSave(nextData);
-                          showToast(`디렉터스 노트 섹션이 ${nextVal ? "노출 [ON]" : "전체 숨김 [OFF]"} 처리되었습니다.`);
+                          persistContent(nextData, `디렉터스 노트 섹션이 ${nextVal ? "노출 [ON]" : "전체 숨김 [OFF]"} 처리되었습니다.`);
                         }}
                         style={{ accentColor: "#f59e0b", width: "16px", height: "16px", cursor: "pointer" }}
                       />
@@ -7031,8 +7127,7 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
                   <button
                     type="button"
                     onClick={() => {
-                      onSave(data);
-                      showToast("ABOUT 섹션 소개 문구가 안전하게 저장되었습니다.");
+                      persistContent(data, "ABOUT 섹션 소개 문구가 안전하게 저장되었습니다.");
                     }}
                     style={{
                       background: "#e50914",
@@ -7267,8 +7362,7 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
                 <button
                   type="button"
                   onClick={() => {
-                    onSave(data);
-                    showToast("로고 다운로드 링크가 성공적으로 저장되었습니다.");
+                    persistContent(data, "로고 다운로드 링크가 성공적으로 저장되었습니다.");
                   }}
                   style={{
                     background: "#e50914",
@@ -9005,11 +9099,23 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: "10px", fontSize: "12px", color: "#9ca3af" }}>
-              <span style={{ display: "inline-block", width: "8px", height: "8px", borderRadius: "50%", background: cloudStatus.connected ? "#22c55e" : "#ef4444" }} />
+              <span
+                style={{
+                  display: "inline-block",
+                  width: "8px",
+                  height: "8px",
+                  borderRadius: "50%",
+                  background: !cloudStatus.connected ? "#ef4444" : authUser ? "#22c55e" : "#f59e0b",
+                }}
+              />
               <span>
-                {cloudStatus.connected
-                  ? `클라우드 Firestore 실시간 동기화 준비 완료 (영화 ${data.films.length}편)`
-                  : "클라우드 연결 상태 확인 중"}
+                {isCheckingCloud
+                  ? "클라우드 연결 상태 확인 중..."
+                  : !cloudStatus.connected
+                  ? `클라우드 연결 차단됨 (${cloudStatus.error || "Firestore 규칙 확인 필요"})`
+                  : authUser
+                  ? `클라우드 Firestore 실시간 동기화 준비 완료 (${authUser.email} · 영화 ${data.films.length}편)`
+                  : "읽기 연결됨 · 저장 전 상단 [Google 연결] 버튼을 눌러 로그인하세요"}
               </span>
               {lastSavedTime && <span>· 최근 저장: {lastSavedTime}</span>}
             </div>

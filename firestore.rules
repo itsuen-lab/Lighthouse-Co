@@ -1,12 +1,106 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /site_content/{document=**} {
-      allow read, write: if true;
-    }
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'itsuen@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidSiteContent(data) {
+      return data.keys().hasAll(['featured', 'films', 'promos', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'featured', 'films', 'promos', 'navItems', 'director',
+          'directorNotes', 'directorNotesVisible', 'journalPosts', 'journalVisible',
+          'about', 'contact', 'artworksVisible', 'mainArtworkIds', 'logo',
+          'promo', 'promosVisible', 'updatedAt', 'serverUpdatedAt', 'updatedBy'
+        ]) &&
+        data.featured is list && data.featured.size() <= 50 &&
+        (data.featured.size() == 0 || data.featured[0] is string) &&
+        data.films is list && data.films.size() <= 200 &&
+        (data.films.size() == 0 || data.films[0] is map) &&
+        data.promos is list && data.promos.size() <= 100 &&
+        (data.promos.size() == 0 || data.promos[0] is map) &&
+        data.updatedAt is string && data.updatedAt.size() <= 64 &&
+        (!('navItems' in data) || (data.navItems is list && data.navItems.size() <= 30 && (data.navItems.size() == 0 || data.navItems[0] is map))) &&
+        (!('directorNotes' in data) || (data.directorNotes is list && data.directorNotes.size() <= 100 && (data.directorNotes.size() == 0 || data.directorNotes[0] is map))) &&
+        (!('journalPosts' in data) || (data.journalPosts is list && data.journalPosts.size() <= 300 && (data.journalPosts.size() == 0 || data.journalPosts[0] is map))) &&
+        (!('mainArtworkIds' in data) || (data.mainArtworkIds is list && data.mainArtworkIds.size() <= 100 && (data.mainArtworkIds.size() == 0 || data.mainArtworkIds[0] is string))) &&
+        (!('director' in data) || data.director is map) &&
+        (!('about' in data) || data.about is map) &&
+        (!('contact' in data) || data.contact is map) &&
+        (!('logo' in data) || data.logo is map) &&
+        (!('promo' in data) || data.promo is map) &&
+        (!('promosVisible' in data) || data.promosVisible is bool) &&
+        (!('artworksVisible' in data) || data.artworksVisible is bool) &&
+        (!('directorNotesVisible' in data) || data.directorNotesVisible is bool) &&
+        (!('journalVisible' in data) || data.journalVisible is bool) &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128)) &&
+        (!('serverUpdatedAt' in data) || data.serverUpdatedAt == request.time);
+    }
+
+    function isValidSiteAnalytics(data) {
+      return data.keys().hasAll(['totalVisits']) &&
+        data.keys().hasOnly(['totalVisits', 'todayVisits', 'dailyVisits', 'postViews', 'filmViews', 'lastUpdated']) &&
+        data.totalVisits is number && data.totalVisits >= 0 &&
+        (!('todayVisits' in data) || (data.todayVisits is number && data.todayVisits >= 0)) &&
+        (!('dailyVisits' in data) || data.dailyVisits is map) &&
+        (!('postViews' in data) || data.postViews is map) &&
+        (!('filmViews' in data) || data.filmViews is map) &&
+        (!('lastUpdated' in data) || (data.lastUpdated is string && data.lastUpdated.size() <= 64));
+    }
+
+    match /site_content/{contentId} {
+      allow get: if isValidId(contentId);
+      allow list: if false;
+      allow create: if isAdmin() && isValidId(contentId) && isValidSiteContent(incoming()) &&
+        incoming().serverUpdatedAt == request.time;
+      allow update: if isAdmin() && isValidId(contentId) && isValidSiteContent(incoming()) &&
+        incoming().serverUpdatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'featured', 'films', 'promos', 'navItems', 'director',
+          'directorNotes', 'directorNotesVisible', 'journalPosts', 'journalVisible',
+          'about', 'contact', 'artworksVisible', 'mainArtworkIds', 'logo',
+          'promo', 'promosVisible', 'updatedAt', 'serverUpdatedAt', 'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    match /site_analytics/{analyticsId} {
+      allow get: if isAdmin() && isValidId(analyticsId);
+      allow list: if false;
+      allow create: if isAdmin() && isValidId(analyticsId) && isValidSiteAnalytics(incoming());
+      allow update: if isAdmin() && isValidId(analyticsId) && isValidSiteAnalytics(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'totalVisits', 'todayVisits', 'dailyVisits', 'postViews', 'filmViews', 'lastUpdated'
+        ]);
+      allow delete: if false;
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && request.auth.uid == adminUid && isValidId(adminUid);
+      allow list, write: if false;
     }
   }
 }
-

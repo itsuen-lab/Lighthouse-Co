@@ -3,13 +3,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { doc, onSnapshot, setDoc, getDoc } from "firebase/firestore";
-import { db } from "../firebase.ts";
+import { doc, onSnapshot, setDoc, getDoc, serverTimestamp } from "firebase/firestore";
+import { db, auth, OperationType, handleFirestoreError, formatFirestoreErrorForUser } from "../firebase.ts";
 import { SiteContent, INITIAL_CONTENT, DEFAULT_NAV_ITEMS } from "../data/content.ts";
 import { resolveAssetUrl, formatGoogleDriveImageUrl } from "../utils/assets.ts";
 
 export const CONTENT_COLLECTION = "site_content";
 export const CONTENT_DOC_ID = "main";
+const CONTENT_DOC_PATH = `${CONTENT_COLLECTION}/${CONTENT_DOC_ID}`;
+const MAX_DOC_BYTES = 950_000;
+
+export interface CloudStatusResult {
+  connected: boolean;
+  filmCount: number;
+  updatedAt?: string;
+  error?: string;
+  authEmail?: string | null;
+  isAdminSignedIn?: boolean;
+}
 
 export const getContentDocRef = () => {
   if (!db) return null;
@@ -30,9 +41,13 @@ export function normalizeContent(raw: any): SiteContent {
     return INITIAL_CONTENT;
   }
 
+  const cleanedRaw = { ...raw };
+  // Strip server-side Firestore Timestamp fields before local caching/editing
+  delete cleanedRaw.serverUpdatedAt;
+
   const base: SiteContent = {
     ...INITIAL_CONTENT,
-    ...raw,
+    ...cleanedRaw,
   };
 
   // 1. Validate & sanitize films
@@ -229,7 +244,6 @@ export function normalizeContent(raw: any): SiteContent {
         visible: n.visible !== false,
       }));
   } else {
-    // Fallback from legacy single director object
     base.directorNotes = [
       {
         id: "note-1",
@@ -242,7 +256,6 @@ export function normalizeContent(raw: any): SiteContent {
     ];
   }
 
-  // Keep legacy single director object in sync with first visible note
   const firstVisibleNote = base.directorNotes.find((n) => n.visible !== false) || base.directorNotes[0];
   if (firstVisibleNote) {
     base.director = {
@@ -288,7 +301,6 @@ export function getStoredLocalContent(): SiteContent | null {
     if (typeof window !== "undefined" && window.localStorage) {
       const saved = window.localStorage.getItem("lighthouse_content");
       if (saved) {
-        // Stale sample data detector: purge if contains legacy unsplash samples or outdated mock featured
         if (
           saved.includes("images.unsplash.com") ||
           saved.includes("ae0c4f96-7ccc-11e7-83c9-6be3df13972a") ||
@@ -318,7 +330,6 @@ export function subscribeToSiteContent(
   onUpdate: (content: SiteContent, isCloud: boolean) => void,
   onError?: (err: Error) => void
 ): () => void {
-  // 1. Immediately emit default/cached data so page renders in 0.01s
   const initialData = getStoredLocalContent() || INITIAL_CONTENT;
   onUpdate(initialData, false);
 
@@ -338,7 +349,6 @@ export function subscribeToSiteContent(
             if (rawCloud && typeof rawCloud === "object") {
               const normalized = normalizeContent(rawCloud);
 
-              // Update local cache
               try {
                 if (typeof window !== "undefined" && window.localStorage) {
                   window.localStorage.setItem("lighthouse_content", JSON.stringify(normalized));
@@ -348,7 +358,6 @@ export function subscribeToSiteContent(
                 // ignore
               }
 
-              // Overwrite with real-time cloud data
               onUpdate(normalized, true);
             }
           }
@@ -358,8 +367,11 @@ export function subscribeToSiteContent(
         }
       },
       (error) => {
-        console.warn("Firestore subscription connection notice:", error?.message || error);
-        if (onError) onError(error);
+        try {
+          handleFirestoreError(error, OperationType.GET, CONTENT_DOC_PATH);
+        } catch (structuredErr) {
+          if (onError) onError(structuredErr as Error);
+        }
       }
     );
 
@@ -372,7 +384,7 @@ export function subscribeToSiteContent(
 }
 
 /**
- * Saves site content to Firestore after deep cleaning undefined fields.
+ * Saves site content to Firestore after deep cleaning undefined fields and validating size.
  */
 export async function saveSiteContentToCloud(content: SiteContent): Promise<SiteContent> {
   const docRef = getContentDocRef();
@@ -382,43 +394,66 @@ export async function saveSiteContentToCloud(content: SiteContent): Promise<Site
 
   const normalized = normalizeContent(content);
 
-  // Deep-clean all undefined values into null/sanitized form
+  // Deep-clean all undefined values and strip any stale serverUpdatedAt field
   const sanitized = JSON.parse(
-    JSON.stringify(normalized, (_key, value) => {
+    JSON.stringify(normalized, (key, value) => {
+      if (key === "serverUpdatedAt") return undefined;
       return value === undefined ? null : value;
     })
   );
 
-  const payload = {
+  const localPayload = {
     ...sanitized,
-    featured: sanitized.featured || INITIAL_CONTENT.featured,
-    films: sanitized.films || INITIAL_CONTENT.films,
-    promos: sanitized.promos || INITIAL_CONTENT.promos,
-    navItems: sanitized.navItems || DEFAULT_NAV_ITEMS,
+    featured: (sanitized.featured || INITIAL_CONTENT.featured).slice(0, 50),
+    films: (sanitized.films || INITIAL_CONTENT.films).slice(0, 200),
+    promos: (sanitized.promos || INITIAL_CONTENT.promos).slice(0, 100),
+    navItems: (sanitized.navItems || DEFAULT_NAV_ITEMS).slice(0, 30),
     updatedAt: new Date().toISOString(),
-    updatedBy: "admin",
+    updatedBy: (auth?.currentUser?.email || "admin").slice(0, 128),
   };
 
-  const finalPayload = JSON.parse(JSON.stringify(payload));
+  const payloadBytes = new TextEncoder().encode(JSON.stringify(localPayload)).length;
+  if (payloadBytes > MAX_DOC_BYTES) {
+    throw new Error(`문서 크기가 Firestore 1MB 제한에 근접했습니다 (${Math.round(payloadBytes / 1024)}KB). 이미지 URL을 외부 링크로 유지해 주세요.`);
+  }
 
-  await setDoc(docRef, finalPayload, { merge: true });
+  const cloudPayload = {
+    ...localPayload,
+    serverUpdatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(docRef, cloudPayload, { merge: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, CONTENT_DOC_PATH);
+  }
 
   try {
     if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.setItem("lighthouse_content", JSON.stringify(finalPayload));
-      window.dispatchEvent(new CustomEvent("lighthouse_content_sync", { detail: finalPayload }));
+      window.localStorage.setItem("lighthouse_content", JSON.stringify(localPayload));
+      window.dispatchEvent(new CustomEvent("lighthouse_content_sync", { detail: localPayload }));
     }
   } catch {
     // ignore
   }
 
-  return finalPayload;
+  return localPayload;
 }
 
-export async function checkFirestoreStatus(): Promise<{ connected: boolean; filmCount: number; updatedAt?: string }> {
+export async function checkFirestoreStatus(): Promise<CloudStatusResult> {
+  const currentEmail = auth?.currentUser?.email || null;
+  const isVerifiedEmail = Boolean(auth?.currentUser?.emailVerified);
   try {
     const docRef = getContentDocRef();
-    if (!docRef) return { connected: false, filmCount: 0 };
+    if (!docRef) {
+      return {
+        connected: false,
+        filmCount: 0,
+        error: "Firestore 데이터베이스가 초기화되지 않았습니다.",
+        authEmail: currentEmail,
+        isAdminSignedIn: Boolean(auth?.currentUser && isVerifiedEmail),
+      };
+    }
 
     const snap = await getDoc(docRef);
     if (snap.exists()) {
@@ -427,11 +462,34 @@ export async function checkFirestoreStatus(): Promise<{ connected: boolean; film
         connected: true,
         filmCount: Array.isArray(d.films) ? d.films.length : 0,
         updatedAt: d.updatedAt,
+        authEmail: currentEmail,
+        isAdminSignedIn: Boolean(auth?.currentUser && isVerifiedEmail),
       };
     }
-    return { connected: true, filmCount: 0 };
+    return {
+      connected: true,
+      filmCount: 0,
+      authEmail: currentEmail,
+      isAdminSignedIn: Boolean(auth?.currentUser && isVerifiedEmail),
+    };
   } catch (err) {
-    console.warn("checkFirestoreStatus error:", err);
-    return { connected: false, filmCount: 0 };
+    try {
+      handleFirestoreError(err, OperationType.GET, CONTENT_DOC_PATH);
+    } catch (structuredErr) {
+      return {
+        connected: false,
+        filmCount: 0,
+        error: formatFirestoreErrorForUser(structuredErr),
+        authEmail: currentEmail,
+        isAdminSignedIn: Boolean(auth?.currentUser && isVerifiedEmail),
+      };
+    }
+    return {
+      connected: false,
+      filmCount: 0,
+      error: formatFirestoreErrorForUser(err),
+      authEmail: currentEmail,
+      isAdminSignedIn: Boolean(auth?.currentUser && isVerifiedEmail),
+    };
   }
 }
