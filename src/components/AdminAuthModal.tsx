@@ -47,13 +47,15 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
       const code = err?.code || "";
       if (code === "auth/popup-closed-by-user") {
         setError("Google 로그인 창이 닫혔습니다.");
+      } else if (code === "auth/popup-blocked") {
+        setError("브라우저에서 Google 로그인 팝업이 차단되었습니다. 팝업 차단을 허용한 뒤 다시 시도해 주세요.");
       } else if (code === "auth/unauthorized-domain") {
         const host = typeof window !== "undefined" ? window.location.hostname : "";
         setError(
           `현재 도메인(${host})이 Firebase 승인된 도메인에 등록되지 않았습니다. Firebase Console > Authentication > 설정 > 승인된 도메인에 추가하거나 아래 비밀번호로 접속하세요.`
         );
       } else {
-        setError(`Google 로그인 실패: ${err?.message || String(err)}`);
+        setError(`Google 로그인 실패 (${code || "error"}): ${err?.message || String(err)}`);
       }
     } finally {
       setIsGoogleLoading(false);

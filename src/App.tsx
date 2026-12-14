@@ -203,7 +203,7 @@ export default function App() {
   });
 
   const requestAdminAccess = useCallback(() => {
-    if (isAuthenticated) {
+    if (isAuthenticated && auth?.currentUser) {
       setIsAdminOpen(true);
     } else {
       setIsAuthModalOpen(true);

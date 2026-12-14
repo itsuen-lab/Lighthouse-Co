@@ -394,13 +394,20 @@ export async function saveSiteContentToCloud(content: SiteContent): Promise<Site
 
   const normalized = normalizeContent(content);
 
-  // Deep-clean all undefined values and strip any stale serverUpdatedAt field
+  // Deep-clean undefined object keys and strip any stale serverUpdatedAt field
   const sanitized = JSON.parse(
     JSON.stringify(normalized, (key, value) => {
       if (key === "serverUpdatedAt") return undefined;
-      return value === undefined ? null : value;
+      return value;
     })
   );
+
+  // Strip any accidental null top-level optional fields
+  for (const key of Object.keys(sanitized)) {
+    if (sanitized[key] === null) {
+      delete sanitized[key];
+    }
+  }
 
   const localPayload = {
     ...sanitized,

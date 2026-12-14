@@ -117,9 +117,13 @@ export function formatFirestoreErrorForUser(error: unknown): string {
     const msg = parsed.error || raw;
     if (msg.includes("Missing or insufficient permissions") || msg.includes("permission-denied")) {
       if (!auth?.currentUser) {
-        return "권한이 없습니다. Google 관리자 계정(itsuen@gmail.com) 로그인 및 Firestore 보안 규칙 업데이트가 필요합니다.";
+        return "Google 관리자(itsuen@gmail.com) 로그인이 되어 있지 않습니다. [Google 연결] 후 저장해 주세요.";
       }
-      return `Firestore 접근 권한이 거부되었습니다 (${auth.currentUser.email || "미인증"}). Firebase Console에서 Firestore 규칙을 업데이트해 주세요.`;
+      const email = auth.currentUser.email || "(이메일 없음)";
+      if (email.toLowerCase() !== "itsuen@gmail.com") {
+        return `현재 계정(${email})에는 쓰기 권한이 없습니다. itsuen@gmail.com 계정으로 다시 로그인해 주세요.`;
+      }
+      return `Firestore 쓰기 권한이 거부되었습니다 (${email}). Firebase Console Firestore 규칙을 확인해 주세요.`;
     }
     if (msg.includes("Quota exceeded")) {
       return "Firestore 일일 무료 할당량이 초과되었습니다.";
@@ -127,7 +131,10 @@ export function formatFirestoreErrorForUser(error: unknown): string {
     return msg;
   } catch {
     if (raw.includes("Missing or insufficient permissions") || raw.includes("permission-denied")) {
-      return "Firestore 접근 권한이 거부되었습니다. Google 관리자 로그인 및 Firestore 규칙을 확인해 주세요.";
+      if (!auth?.currentUser) {
+        return "Google 관리자(itsuen@gmail.com) 로그인이 되어 있지 않습니다. [Google 연결] 후 저장해 주세요.";
+      }
+      return `Firestore 접근 권한이 거부되었습니다 (${auth.currentUser.email || "미인증"}).`;
     }
     return raw;
   }

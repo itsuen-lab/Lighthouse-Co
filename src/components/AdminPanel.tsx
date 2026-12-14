@@ -231,23 +231,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     [persistContent]
   );
 
-  const handleGoogleConnect = async () => {
+  const handleGoogleConnect = async (): Promise<User | null> => {
     try {
       const result = await signInWithPopup(auth, googleProvider);
       const email = result.user?.email || "";
       if (email && email.toLowerCase() !== "itsuen@gmail.com") {
         showToast(`❌ 관리자 계정(itsuen@gmail.com)이 아닙니다: ${email}`);
-        return;
+        return null;
       }
       await refreshCloudStatus();
       showToast(`✅ Google 관리자(${email}) 연결 완료`);
+      return result.user;
     } catch (err: any) {
       if (err?.code === "auth/unauthorized-domain") {
         const host = typeof window !== "undefined" ? window.location.hostname : "";
         showToast(`❌ 승인되지 않은 도메인(${host})입니다. Firebase Console에서 도메인을 추가해 주세요.`);
+      } else if (err?.code === "auth/popup-blocked") {
+        showToast("❌ 브라우저 팝업이 차단되었습니다. 팝업 허용 후 다시 눌러주세요.");
       } else if (err?.code !== "auth/popup-closed-by-user") {
-        showToast(`❌ Google 로그인 실패: ${err?.message || String(err)}`);
+        showToast(`❌ Google 로그인 실패 (${err?.code || "error"}): ${err?.message || String(err)}`);
       }
+      return null;
     }
   };
 
@@ -1255,6 +1259,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
     try {
       setIsSaving(true);
+      // If not signed in with admin Google account yet, prompt sign-in right inside the user click gesture
+      if (!auth?.currentUser || (auth.currentUser.email || "").toLowerCase() !== "itsuen@gmail.com") {
+        const signedUser = await handleGoogleConnect();
+        if (!signedUser) {
+          return;
+        }
+      }
       await Promise.resolve(onSave(data));
       const nowStr = new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
       setLastSavedTime(nowStr);
@@ -1842,6 +1853,46 @@ window.LIGHTHOUSE_CONTENT = ${JSON.stringify(data, null, 2)};
 
         {/* Content Workspace Area */}
         <main style={{ flex: 1, overflowY: "auto", padding: "36px 48px", background: "#151515" }}>
+          {(!authUser || (authUser.email || "").toLowerCase() !== "itsuen@gmail.com") && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "16px",
+                flexWrap: "wrap",
+                background: "rgba(245, 158, 11, 0.14)",
+                border: "1px solid rgba(245, 158, 11, 0.45)",
+                padding: "14px 18px",
+                marginBottom: "24px",
+                borderRadius: "4px",
+              }}
+            >
+              <div style={{ fontSize: "13px", color: "#fde68a", lineHeight: 1.5 }}>
+                {!authUser
+                  ? "⚠ 현재 비밀번호 인증으로만 열려 있어 클라우드 쓰기가 차단됩니다. Google 관리자 계정(itsuen@gmail.com)을 연결해 주세요."
+                  : `⚠ 현재 로그인된 계정(${authUser.email})에는 클라우드 저장 권한이 없습니다. itsuen@gmail.com 계정으로 연결해 주세요.`}
+              </div>
+              <button
+                type="button"
+                onClick={handleGoogleConnect}
+                style={{
+                  background: "#f59e0b",
+                  color: "#000",
+                  border: "none",
+                  padding: "8px 16px",
+                  fontSize: "12px",
+                  fontWeight: 800,
+                  cursor: "pointer",
+                  borderRadius: "4px",
+                  flexShrink: 0,
+                }}
+              >
+                Google 관리자(itsuen@gmail.com) 연결하기
+              </button>
+            </div>
+          )}
+
           {/* TAB 1: FILMS MANAGER */}
           {activeTab === "films" && (
             <div>
